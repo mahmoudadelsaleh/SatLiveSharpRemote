@@ -3,82 +3,123 @@ name: Build SatLive APK
 on:
   push:
     branches: [main, master]
+    paths:
+      - '**'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout repository
+      - name: Get repository files
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Locate Android project
-        shell: bash
-        run: |
-          set -e
-
-          echo "Searching for Android project..."
-
-          SETTINGS=$(find . -type f -name "settings.gradle.kts" \
-            -not -path "*/.git/*" \
-            -not -path "*/.gradle/*" \
-            -print -quit)
-
-          if [ -z "$SETTINGS" ]; then
-            echo "Project not found. Searching ZIP files..."
-
-            mkdir -p extracted
-
-            ZIP=$(find . -maxdepth 2 -type f -iname "*.zip" -print -quit)
-
-            if [ -z "$ZIP" ]; then
-              echo "ERROR: No project files or ZIP archive found."
-              exit 1
-            fi
-
-            unzip -q -o "$ZIP" -d extracted
-
-            SETTINGS=$(find extracted -type f -name "settings.gradle.kts" \
-              -not -path "*/.gradle/*" \
-              -print -quit)
-          fi
-
-          if [ -z "$SETTINGS" ]; then
-            echo "ERROR: settings.gradle.kts not found."
-            exit 1
-          fi
-
-          PROJECT_DIR=$(dirname "$SETTINGS")
-
-          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
-            echo "ERROR: app/build.gradle.kts not found in $PROJECT_DIR"
-            exit 1
-          fi
-
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-          echo "Project found at: $PROJECT_DIR"
-          ls -la "$PROJECT_DIR"
-
-      - name: Setup Gradle
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Build APK
-        run: gradle assembleDebug --no-daemon
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: Locate project or extract uploaded ZIP
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT_DIR=""
+
+          # First, use a Gradle Android project already present in the repository.
+          if [[ -f settings.gradle.kts && -f app/build.gradle.kts ]]; then
+            PROJECT_DIR="$GITHUB_WORKSPACE"
+          else
+            # Otherwise, extract the SatLive archive automatically.
+            ZIP_FILE=""
+            for candidate in \
+              "$GITHUB_WORKSPACE/SatLive-Sharp-Remote-Integrated-FIX1.zip" \
+              "$GITHUB_WORKSPACE/SatLive-Sharp-Remote-Integrated.zip" \
+              "$GITHUB_WORKSPACE/SatLive-VideoOnly-Fullscreen.zip"; do
+              if [[ -f "$candidate" ]]; then ZIP_FILE="$candidate"; break; fi
+            done
+
+            if [[ -z "$ZIP_FILE" ]]; then
+              ZIP_FILE="$(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -iname 'SatLive*.zip' -print -quit)"
+            fi
+
+            if [[ -z "$ZIP_FILE" ]]; then
+              echo "لم يتم العثور على مشروع Gradle أو ملف SatLive ZIP داخل المستودع." >&2
+              exit 1
+            fi
+
+            EXTRACT_DIR="$RUNNER_TEMP/satlive-project"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
+
+            SETTINGS_FILE="$(find "$EXTRACT_DIR" -type f -name settings.gradle.kts -print -quit)"
+            if [[ -z "$SETTINGS_FILE" ]]; then
+              echo "ملف settings.gradle.kts غير موجود داخل الملف المضغوط." >&2
+              exit 1
+            fi
+            PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          fi
+
+          if [[ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]]; then
+            echo "لم يتم العثور على app/build.gradle.kts بجوار settings.gradle.kts." >&2
+            exit 1
+          fi
+
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Project directory: $PROJECT_DIR"
+
+      - name: Apply duplicate META-INF packaging fix (temporary build copy only)
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project.outputs.dir }}
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import os
+          gradle_file = Path(os.environ["PROJECT_DIR"]) / "app" / "build.gradle.kts"
+          source = gradle_file.read_text(encoding="utf-8")
+          marker = "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+          if marker not in source:
+              block = "\n".join([
+                  "// Avoid duplicate OSGi manifest entries from BouncyCastle dependencies.",
+                  "packaging {", "    resources {",
+                  '        excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"',
+                  "    }", "}", ""
+              ])
+              if "\ndependencies {" in source:
+                  source = source.replace("\ndependencies {", "\n" + block + "\ndependencies {", 1)
+              else:
+                  source += "\n" + block
+              gradle_file.write_text(source, encoding="utf-8")
+          print("META-INF packaging exclusion ready.")
+          PYCODE
+
+      - name: Build debug APK
+        run: gradle -p "${{ steps.project.outputs.dir }}" :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          APK="${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          echo "APK generated: $APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: SatLive-APK
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          name: SatLiveMas-debug-APK
+          path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
